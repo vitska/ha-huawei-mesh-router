@@ -603,6 +603,16 @@ class HuaweiKnownDevicesSensor(HuaweiSensor):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_native_value: int = 0
 
+    def __init__(
+        self,
+        coordinator: HuaweiDataUpdateCoordinator,
+        description: HuaweiSensorEntityDescription,
+    ) -> None:
+        """Initialize."""
+        super().__init__(coordinator, description)
+        self._attr_native_value = 0
+        self._attr_extra_state_attributes = {}
+
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""

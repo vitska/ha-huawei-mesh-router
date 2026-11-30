@@ -497,7 +497,11 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
             configuration_url=self.get_configuration_url(),
             identifiers={(DOMAIN, f"{self.primary_router_serial_number}_{device_mac}".lower())},
             manufacturer=ATTR_MANUFACTURER,
-            model=device.interface_type or "Client",
+            model={
+                HuaweiInterfaceType.INTERFACE_5GHZ: "Wi-Fi 5 GHz",
+                HuaweiInterfaceType.INTERFACE_2_4GHZ: "Wi-Fi 2.4 GHz",
+                HuaweiInterfaceType.INTERFACE_LAN: "Wired",
+            }.get(device.interface_type, "Client"),
             name=device.name or device.host_name or device_mac,
             via_device=(DOMAIN, via_serial) if via_serial else None,
         )
