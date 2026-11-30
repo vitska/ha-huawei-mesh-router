@@ -790,8 +790,15 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
                     self._total += average_rate * 1024.0 * elapsed
 
         self._previous_sample = now
-        self._previous_rate = current_rate
-        self._previous_bytes = current_bytes
+        if device is None or not device.is_active:
+            # The router keeps cumulative counters per connection: re-baseline on
+            # the next active sample so a reconnecting device is not credited with
+            # everything it transferred since the router booted.
+            self._previous_rate = None
+            self._previous_bytes = None
+        else:
+            self._previous_rate = current_rate
+            self._previous_bytes = current_bytes
         self._attr_native_value = round(self._total)
         self._attr_extra_state_attributes["period"] = self._bucket
         self._attr_extra_state_attributes["source"] = (
