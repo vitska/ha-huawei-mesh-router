@@ -281,6 +281,18 @@ class ConnectedDevice:
         return self._filter_mode
 
     @property
+    def upload_rate_kilobytes_s(self) -> float:
+        """Return the current upload rate in kilobytes per second."""
+        value = self._data.get("upload_rate_kilobytes_s", 0)
+        return value if isinstance(value, (int, float)) else 0
+
+    @property
+    def download_rate_kilobytes_s(self) -> float:
+        """Return the current download rate in kilobytes per second."""
+        value = self._data.get("download_rate_kilobytes_s", 0)
+        return value if isinstance(value, (int, float)) else 0
+
+    @property
     def all_attrs(self) -> Iterable[Tuple[str, Any]]:
         """Return dictionary with additional attributes."""
         for key, value in self._data.items():

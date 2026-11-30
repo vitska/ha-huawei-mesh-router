@@ -12,6 +12,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import UnitOfDataRate
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -42,6 +43,21 @@ _FUNCTION_UID_CLIENTS: Final = "sensor_clients"
 
 _FUNCTION_DISPLAYED_NAME_UPTIME: Final = "uptime"
 _FUNCTION_UID_UPTIME: Final = "sensor_uptime"
+
+_FUNCTION_DISPLAYED_NAME_UPLOAD_RATE: Final = "upload rate"
+_FUNCTION_UID_UPLOAD_RATE: Final = "sensor_upload_rate"
+
+_FUNCTION_DISPLAYED_NAME_DOWNLOAD_RATE: Final = "download rate"
+_FUNCTION_UID_DOWNLOAD_RATE: Final = "sensor_download_rate"
+
+_FUNCTION_DISPLAYED_NAME_WAN_UPLOAD_RATE: Final = "wan upload rate"
+_FUNCTION_UID_WAN_UPLOAD_RATE: Final = "sensor_wan_upload_rate"
+
+_FUNCTION_DISPLAYED_NAME_WAN_DOWNLOAD_RATE: Final = "wan download rate"
+_FUNCTION_UID_WAN_DOWNLOAD_RATE: Final = "sensor_wan_download_rate"
+
+_FUNCTION_DISPLAYED_NAME_KNOWN_DEVICES: Final = "known devices"
+_FUNCTION_UID_KNOWN_DEVICES: Final = "sensor_known_devices"
 
 ENTITY_DOMAIN: Final = "sensor"
 
@@ -154,7 +170,61 @@ async def async_setup_entry(
             )
         )
 
+    sensors.extend(
+        [
+            HuaweiWanRateSensor(
+                coordinator,
+                HuaweiSensorEntityDescription(
+                    key="wan_upload_rate",
+                    icon="mdi:upload-network",
+                    name=generate_entity_name(
+                        _FUNCTION_DISPLAYED_NAME_WAN_UPLOAD_RATE,
+                        coordinator.primary_router_name,
+                    ),
+                    device_mac=None,
+                    device_name=None,
+                    function_uid=_FUNCTION_UID_WAN_UPLOAD_RATE,
+                    function_name=_FUNCTION_DISPLAYED_NAME_WAN_UPLOAD_RATE,
+                ),
+                is_upload=True,
+            ),
+            HuaweiWanRateSensor(
+                coordinator,
+                HuaweiSensorEntityDescription(
+                    key="wan_download_rate",
+                    icon="mdi:download-network",
+                    name=generate_entity_name(
+                        _FUNCTION_DISPLAYED_NAME_WAN_DOWNLOAD_RATE,
+                        coordinator.primary_router_name,
+                    ),
+                    device_mac=None,
+                    device_name=None,
+                    function_uid=_FUNCTION_UID_WAN_DOWNLOAD_RATE,
+                    function_name=_FUNCTION_DISPLAYED_NAME_WAN_DOWNLOAD_RATE,
+                ),
+                is_upload=False,
+            ),
+            HuaweiKnownDevicesSensor(
+                coordinator,
+                HuaweiSensorEntityDescription(
+                    key="known_devices",
+                    icon="mdi:devices",
+                    name=generate_entity_name(
+                        _FUNCTION_DISPLAYED_NAME_KNOWN_DEVICES,
+                        coordinator.primary_router_name,
+                    ),
+                    device_mac=None,
+                    device_name=None,
+                    function_uid=_FUNCTION_UID_KNOWN_DEVICES,
+                    function_name=_FUNCTION_DISPLAYED_NAME_KNOWN_DEVICES,
+                ),
+            ),
+        ]
+    )
+
     async_add_entities(sensors)
+
+    watch_for_client_rate_sensors(coordinator, config_entry, async_add_entities)
 
     watch_for_additional_routers(
         coordinator, config_entry, integration_options, async_add_entities
@@ -388,3 +458,176 @@ class HuaweiConnectedDevicesSensor(HuaweiSensor):
             self._attr_extra_state_attributes[f"untagged_clients"] = untagged_clients
 
         super()._handle_coordinator_update()
+
+
+# ---------------------------
+#   watch_for_client_rate_sensors
+# ---------------------------
+def watch_for_client_rate_sensors(
+    coordinator: HuaweiDataUpdateCoordinator,
+    config_entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Create upload/download rate sensors for every connected client device."""
+    known: dict[MAC_ADDR, list[HuaweiClientRateSensor]] = {}
+
+    @callback
+    def coordinator_updated() -> None:
+        new_entities: list[HuaweiSensor] = []
+        for mac, device in coordinator.connected_devices.items():
+            if device.is_router or mac in known:
+                continue
+
+            entities = [
+                HuaweiClientRateSensor(coordinator, mac, device.name, True),
+                HuaweiClientRateSensor(coordinator, mac, device.name, False),
+            ]
+            known[mac] = entities
+            new_entities.extend(entities)
+
+        if new_entities:
+            async_add_entities(new_entities)
+
+    config_entry.async_on_unload(coordinator.async_add_listener(coordinator_updated))
+    coordinator_updated()
+
+
+# ---------------------------
+#   HuaweiClientRateSensor
+# ---------------------------
+class HuaweiClientRateSensor(HuaweiSensor):
+    """Current upload or download rate of a single client device."""
+
+    _attr_native_unit_of_measurement = UnitOfDataRate.KILOBYTES_PER_SECOND
+    _attr_device_class = SensorDeviceClass.DATA_RATE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_value: float = 0
+
+    def __init__(
+        self,
+        coordinator: HuaweiDataUpdateCoordinator,
+        device_mac: MAC_ADDR,
+        device_name: str,
+        is_upload: bool,
+    ) -> None:
+        """Initialize."""
+        function_uid = (
+            _FUNCTION_UID_UPLOAD_RATE if is_upload else _FUNCTION_UID_DOWNLOAD_RATE
+        )
+        function_name = (
+            _FUNCTION_DISPLAYED_NAME_UPLOAD_RATE
+            if is_upload
+            else _FUNCTION_DISPLAYED_NAME_DOWNLOAD_RATE
+        )
+        description = HuaweiSensorEntityDescription(
+            key=f"{device_mac}_{function_uid}",
+            icon="mdi:upload-network-outline" if is_upload else "mdi:download-network-outline",
+            name=generate_entity_name(function_name, device_name),
+            device_mac=device_mac,
+            device_name=device_name,
+            function_uid=function_uid,
+            function_name=function_name,
+        )
+        super().__init__(coordinator, description)
+        # A client is not a router, so it needs the client device entry.
+        self._attr_device_info = coordinator.get_client_device_info(device_mac)
+        self._is_upload = is_upload
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return self.coordinator.is_router_online()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        device = self.coordinator.connected_devices.get(
+            self.entity_description.device_mac
+        )
+        if device is None:
+            self._attr_native_value = 0
+        elif self._is_upload:
+            self._attr_native_value = device.upload_rate_kilobytes_s
+        else:
+            self._attr_native_value = device.download_rate_kilobytes_s
+        super()._handle_coordinator_update()
+
+
+# ---------------------------
+#   HuaweiWanRateSensor
+# ---------------------------
+class HuaweiWanRateSensor(HuaweiSensor):
+    """Current WAN upload or download rate of the primary router."""
+
+    _attr_native_unit_of_measurement = UnitOfDataRate.KILOBYTES_PER_SECOND
+    _attr_device_class = SensorDeviceClass.DATA_RATE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_value: float = 0
+
+    def __init__(
+        self,
+        coordinator: HuaweiDataUpdateCoordinator,
+        description: HuaweiSensorEntityDescription,
+        is_upload: bool,
+    ) -> None:
+        """Initialize."""
+        super().__init__(coordinator, description)
+        self._is_upload = is_upload
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return self.coordinator.is_router_online()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        wan_info = self.coordinator.get_wan_info()
+        if wan_info is None:
+            self._attr_native_value = 0
+        elif self._is_upload:
+            self._attr_native_value = wan_info.upload_rate
+        else:
+            self._attr_native_value = wan_info.download_rate
+        super()._handle_coordinator_update()
+
+
+# ---------------------------
+#   HuaweiKnownDevicesSensor
+# ---------------------------
+class HuaweiKnownDevicesSensor(HuaweiSensor):
+    """Number of client devices known to the mesh, with a compact device list."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "devices"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_native_value: int = 0
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        devices = [
+            device
+            for device in self.coordinator.connected_devices.values()
+            if not device.is_router
+        ]
+        self._attr_native_value = len(devices)
+
+        self._attr_extra_state_attributes["active"] = sum(
+            1 for device in devices if device.is_active
+        )
+        self._attr_extra_state_attributes["inactive"] = sum(
+            1 for device in devices if not device.is_active
+        )
+        self._attr_extra_state_attributes["devices"] = [
+            (
+                f"{device.name} mac={device.mac} ip={device.ip_address or '-'} "
+                f"active={int(device.is_active)} via={device.connected_via_name or '-'} "
+                f"up_kBps={device.upload_rate_kilobytes_s} "
+                f"down_kBps={device.download_rate_kilobytes_s}"
+            )
+            for device in sorted(devices, key=lambda item: (item.name or "").lower())
+        ]
+
+        super()._handle_coordinator_update()
+

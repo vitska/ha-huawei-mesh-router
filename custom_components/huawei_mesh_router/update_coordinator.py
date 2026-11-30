@@ -473,6 +473,35 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
         )
         return result
 
+    def get_client_device_info(self, device_mac: MAC_ADDR | None = None) -> DeviceInfo | None:
+        """Return the DeviceInfo of a connected client device.
+
+        Returns None for routers (they have their own device entry) and for
+        unknown MAC addresses.
+        """
+        if not device_mac:
+            return None
+
+        device = self._connected_devices.get(device_mac)
+        if not device or device.is_router:
+            return None
+
+        via_id = device.connected_via_id
+        via_serial = self.primary_router_serial_number
+        if via_id and via_id != CONNECTED_VIA_ID_PRIMARY:
+            via_router_info = self.get_router_info(via_id)
+            if via_router_info:
+                via_serial = via_router_info.serial_number
+
+        return DeviceInfo(
+            configuration_url=self.get_configuration_url(),
+            identifiers={(DOMAIN, f"{self.primary_router_serial_number}_{device_mac}".lower())},
+            manufacturer=ATTR_MANUFACTURER,
+            model=device.interface_type or "Client",
+            name=device.name or device.host_name or device_mac,
+            via_device=(DOMAIN, via_serial) if via_serial else None,
+        )
+
     def _safe_disconnect(self, api: HuaweiApi) -> None:
         """Disconnect from API."""
         try:
@@ -1144,6 +1173,34 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
                     is_guest=device_data.is_guest,
                     is_hilink=device_data.is_hilink,
                     is_router=device_data.is_router,
+                )
+
+        # Devices known only from the mesh topology (for example a client of a
+        # sub-router that the primary router's host table does not list) used to
+        # be dropped. Add them, so every device the mesh reports is visible.
+        for mac, connected_via in devices_to_routers.items():
+            if mac in self._connected_devices:
+                continue
+
+            device = ConnectedDevice(
+                mac,
+                mac,
+                mac,
+                True,
+                [],
+                None,
+                connected_via=connected_via.get("name"),
+                connected_via_id=connected_via.get("id"),
+            )
+            self._connected_devices[mac] = device
+            if not self._is_initial_update:
+                self._events.fire_device_connected(
+                    self.primary_router_serial_number,
+                    mac,
+                    None,
+                    mac,
+                    connected_via.get("id"),
+                    connected_via.get("name"),
                 )
 
         self._logger.debug("Connected devices updated")
