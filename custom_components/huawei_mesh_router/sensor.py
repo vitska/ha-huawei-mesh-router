@@ -695,13 +695,16 @@ class HuaweiKnownDevicesSensor(HuaweiSensor):
         self._attr_extra_state_attributes["inactive"] = sum(
             1 for device in devices if not device.is_active
         )
-        self._attr_extra_state_attributes["devices"] = [
-            (
-                f"{device.name} mac={device.mac} ip={device.ip_address or '-'} "
-                f"active={int(device.is_active)} via={device.connected_via_name or '-'} "
-                f"up_kBps={device.upload_rate_kilobytes_s} "
-                f"down_kBps={device.download_rate_kilobytes_s}"
-            )
+        self._attr_extra_state_attributes["device_list"] = [
+            {
+                "name": device.name,
+                "mac": device.mac,
+                "ip": device.ip_address,
+                "active": device.is_active,
+                "via": device.connected_via_name,
+                "upload": device.upload_rate_kilobytes_s,
+                "download": device.download_rate_kilobytes_s,
+            }
             for device in sorted(devices, key=lambda item: (item.name or "").lower())
         ]
 
