@@ -59,6 +59,12 @@ _FUNCTION_UID_WAN_DOWNLOAD_RATE: Final = "sensor_wan_download_rate"
 _FUNCTION_DISPLAYED_NAME_KNOWN_DEVICES: Final = "known devices"
 _FUNCTION_UID_KNOWN_DEVICES: Final = "sensor_known_devices"
 
+_FUNCTION_DISPLAYED_NAME_IP_ADDRESS: Final = "ip address"
+_FUNCTION_UID_IP_ADDRESS: Final = "sensor_ip_address"
+
+_FUNCTION_DISPLAYED_NAME_MAC_ADDRESS: Final = "mac address"
+_FUNCTION_UID_MAC_ADDRESS: Final = "sensor_mac_address"
+
 ENTITY_DOMAIN: Final = "sensor"
 
 
@@ -224,7 +230,7 @@ async def async_setup_entry(
 
     async_add_entities(sensors)
 
-    watch_for_client_rate_sensors(coordinator, config_entry, async_add_entities)
+    watch_for_client_sensors(coordinator, config_entry, async_add_entities)
 
     watch_for_additional_routers(
         coordinator, config_entry, integration_options, async_add_entities
@@ -463,13 +469,13 @@ class HuaweiConnectedDevicesSensor(HuaweiSensor):
 # ---------------------------
 #   watch_for_client_rate_sensors
 # ---------------------------
-def watch_for_client_rate_sensors(
+def watch_for_client_sensors(
     coordinator: HuaweiDataUpdateCoordinator,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Create upload/download rate sensors for every connected client device."""
-    known: dict[MAC_ADDR, list[HuaweiClientRateSensor]] = {}
+    """Create rate and address sensors for every connected client device."""
+    known: dict[MAC_ADDR, list[HuaweiSensor]] = {}
 
     @callback
     def coordinator_updated() -> None:
@@ -481,6 +487,8 @@ def watch_for_client_rate_sensors(
             entities = [
                 HuaweiClientRateSensor(coordinator, mac, device.name, True),
                 HuaweiClientRateSensor(coordinator, mac, device.name, False),
+                HuaweiClientInfoSensor(coordinator, mac, device.name, True),
+                HuaweiClientInfoSensor(coordinator, mac, device.name, False),
             ]
             known[mac] = entities
             new_entities.extend(entities)
@@ -550,6 +558,64 @@ class HuaweiClientRateSensor(HuaweiSensor):
             self._attr_native_value = device.upload_rate_kilobytes_s
         else:
             self._attr_native_value = device.download_rate_kilobytes_s
+        super()._handle_coordinator_update()
+
+
+# ---------------------------
+#   HuaweiClientInfoSensor
+# ---------------------------
+class HuaweiClientInfoSensor(HuaweiSensor):
+    """Diagnostic IP or MAC address of a single client device."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_native_value: str | None = None
+
+    def __init__(
+        self,
+        coordinator: HuaweiDataUpdateCoordinator,
+        device_mac: MAC_ADDR,
+        device_name: str,
+        is_mac: bool,
+    ) -> None:
+        """Initialize."""
+        function_uid = (
+            _FUNCTION_UID_MAC_ADDRESS if is_mac else _FUNCTION_UID_IP_ADDRESS
+        )
+        function_name = (
+            _FUNCTION_DISPLAYED_NAME_MAC_ADDRESS
+            if is_mac
+            else _FUNCTION_DISPLAYED_NAME_IP_ADDRESS
+        )
+        description = HuaweiSensorEntityDescription(
+            key=f"{device_mac}_{function_uid}",
+            icon="mdi:network" if is_mac else "mdi:ip-network",
+            name=generate_entity_name(function_name, device_name),
+            device_mac=device_mac,
+            device_name=device_name,
+            function_uid=function_uid,
+            function_name=function_name,
+        )
+        super().__init__(coordinator, description)
+        self._attr_device_info = coordinator.get_client_device_info(device_mac)
+        self._is_mac = is_mac
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return self.coordinator.is_router_online()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        device = self.coordinator.connected_devices.get(
+            self.entity_description.device_mac
+        )
+        if device is None:
+            self._attr_native_value = None
+        elif self._is_mac:
+            self._attr_native_value = device.mac
+        else:
+            self._attr_native_value = device.ip_address
         super()._handle_coordinator_update()
 
 

@@ -17,6 +17,7 @@ from homeassistant.const import (
     CONF_SSL,
     CONF_USERNAME,
     CONF_VERIFY_SSL,
+    CONNECTION_NETWORK_MAC,
 )
 from homeassistant.core import HomeAssistant, callback, CALLBACK_TYPE
 from homeassistant.helpers import entity_registry
@@ -495,6 +496,7 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
 
         return DeviceInfo(
             configuration_url=self.get_configuration_url(),
+            connections={(CONNECTION_NETWORK_MAC, str(device_mac).lower())},
             identifiers={(DOMAIN, f"{self.primary_router_serial_number}_{device_mac}".lower())},
             manufacturer=ATTR_MANUFACTURER,
             model={
