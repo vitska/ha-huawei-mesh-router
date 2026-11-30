@@ -17,6 +17,16 @@ MAC_ADDR: TypeAlias = str
 KILOBYTES_PER_SECOND: TypeAlias = int
 
 
+def _to_int(value: Any) -> int | None:
+    """Convert a router value that may be a string or number to int."""
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
 # ---------------------------
 #   Feature
 # ---------------------------
@@ -377,6 +387,22 @@ class HuaweiClientDevice:
     def download_rate(self) -> KILOBYTES_PER_SECOND:
         """Return the download rate in kilobytes per second."""
         return self._data.get("DownRate", 0)
+
+    @property
+    def address_source(self) -> str | None:
+        """Return how the router assigned the IP address (DHCP, Static, ...)."""
+        value = self._data.get("AddressSource")
+        return value if isinstance(value, str) and value else None
+
+    @property
+    def tx_kbytes(self) -> int | None:
+        """Return the router-side transmitted kilobytes, when reported."""
+        return _to_int(self._data.get("TxKBytes"))
+
+    @property
+    def rx_kbytes(self) -> int | None:
+        """Return the router-side received kilobytes, when reported."""
+        return _to_int(self._data.get("RxKBytes"))
 
 
 # ---------------------------

@@ -293,6 +293,24 @@ class ConnectedDevice:
         return value if isinstance(value, (int, float)) else 0
 
     @property
+    def ip_source(self) -> str | None:
+        """Return how the router assigned the IP address."""
+        value = self._data.get("ip_source")
+        return value if isinstance(value, str) and value else None
+
+    @property
+    def tx_kbytes(self) -> int | None:
+        """Return the router-side transmitted kilobytes."""
+        value = self._data.get("tx_kbytes")
+        return value if isinstance(value, int) else None
+
+    @property
+    def rx_kbytes(self) -> int | None:
+        """Return the router-side received kilobytes."""
+        value = self._data.get("rx_kbytes")
+        return value if isinstance(value, int) else None
+
+    @property
     def all_attrs(self) -> Iterable[Tuple[str, Any]]:
         """Return dictionary with additional attributes."""
         for key, value in self._data.items():

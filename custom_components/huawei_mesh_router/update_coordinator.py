@@ -325,7 +325,6 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
         )
 
         self._connected_devices: dict[MAC_ADDR, ConnectedDevice] = {}
-        self._raw_device_sample: dict | None = None
         self._wan_info: HuaweiConnectionInfo | None = None
 
         self._config: ConfigEntry = config_entry
@@ -381,11 +380,6 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
     def cfg_host(self) -> str:
         """Return the host of the router."""
         return self.config_entry.data[CONF_HOST]
-
-    @property
-    def raw_device_sample(self) -> dict | None:
-        """Return one raw router payload, for diagnostics."""
-        return self._raw_device_sample
 
     @property
     def connected_devices(self) -> dict[MAC_ADDR, ConnectedDevice]:
@@ -1048,8 +1042,6 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
 
         for device_data in devices_data:
             mac: MAC_ADDR = device_data.mac_address
-            if self._raw_device_sample is None and device_data.is_active:
-                self._raw_device_sample = device_data.raw_data
             ip_address: str = device_data.ip_address
             host_name: str = device_data.host_name or f"device_{mac}"
             name: str = device_data.actual_name or host_name
@@ -1177,6 +1169,9 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
                     download_rate_kilobytes_s=device_data.download_rate,
                     upload_rate=get_readable_rate(device_data.upload_rate),
                     download_rate=get_readable_rate(device_data.download_rate),
+                    ip_source=device_data.address_source,
+                    tx_kbytes=device_data.tx_kbytes,
+                    rx_kbytes=device_data.rx_kbytes,
                 )
             else:
                 device.update_device_data(
@@ -1190,6 +1185,7 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
                     is_guest=device_data.is_guest,
                     is_hilink=device_data.is_hilink,
                     is_router=device_data.is_router,
+                    ip_source=device_data.address_source,
                 )
 
         # Devices known only from the mesh topology (for example a client of a

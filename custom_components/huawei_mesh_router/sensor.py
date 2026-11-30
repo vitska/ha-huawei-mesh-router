@@ -70,6 +70,21 @@ _FUNCTION_UID_MAC_ADDRESS: Final = "sensor_mac_address"
 PERIOD_DAY: Final = "day"
 PERIOD_MONTH: Final = "month"
 
+IP_SOURCE_AUTOMATIC: Final = "automatic"
+IP_SOURCE_RESERVED: Final = "reserved"
+
+
+def map_ip_source(raw_value: str | None) -> str | None:
+    """Map the router's AddressSource to automatic/reserved."""
+    if not raw_value:
+        return None
+    value = str(raw_value).strip().lower()
+    if value in ("dhcp", "auto", "automatic", "dynamic"):
+        return IP_SOURCE_AUTOMATIC
+    if "static" in value or "reserv" in value or "manual" in value or "bind" in value:
+        return IP_SOURCE_RESERVED
+    return value
+
 ENTITY_DOMAIN: Final = "sensor"
 
 
@@ -629,6 +644,9 @@ class HuaweiClientInfoSensor(HuaweiSensor):
             self._attr_native_value = device.mac
         else:
             self._attr_native_value = device.ip_address
+            source = map_ip_source(device.ip_source)
+            if source:
+                self._attr_extra_state_attributes["ip_source"] = source
         super()._handle_coordinator_update()
 
 
@@ -679,6 +697,7 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
         self._bucket: str | None = None
         self._previous_sample: datetime | None = None
         self._previous_rate: float | None = None
+        self._previous_bytes: int | None = None
         self._attr_extra_state_attributes = {}
         self._attr_last_reset = None
 
@@ -739,31 +758,45 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
             self.entity_description.device_mac
         )
         current_rate = None
+        current_bytes = None
         if device is not None:
             current_rate = (
                 float(device.upload_rate_kilobytes_s)
                 if self._is_upload
                 else float(device.download_rate_kilobytes_s)
             )
+            # The router reports cumulative Tx/Rx kilobytes per device; their
+            # delta is exact regardless of the polling interval.
+            kbytes = device.tx_kbytes if self._is_upload else device.rx_kbytes
+            if kbytes is not None:
+                current_bytes = kbytes * 1024
 
         if (
             device is not None
             and device.is_active
-            and current_rate is not None
             and self._previous_sample is not None
-            and self._previous_rate is not None
         ):
-            elapsed = (now - self._previous_sample).total_seconds()
-            if 0 < elapsed <= 3600:
-                # Trapezoidal integration: sampled instantaneous rates are noisy,
-                # so use the mean of the two surrounding samples.
-                average_rate = (self._previous_rate + current_rate) / 2.0
-                self._total += average_rate * 1024.0 * elapsed
+            if current_bytes is not None and self._previous_bytes is not None:
+                delta = current_bytes - self._previous_bytes
+                if delta < 0:
+                    # The router counter restarted (router reboot or lease reset).
+                    delta = current_bytes
+                self._total += delta
+            elif current_rate is not None and self._previous_rate is not None:
+                elapsed = (now - self._previous_sample).total_seconds()
+                if 0 < elapsed <= 3600:
+                    # Fallback: trapezoidal integration of the sampled rates.
+                    average_rate = (self._previous_rate + current_rate) / 2.0
+                    self._total += average_rate * 1024.0 * elapsed
 
         self._previous_sample = now
         self._previous_rate = current_rate
+        self._previous_bytes = current_bytes
         self._attr_native_value = round(self._total)
         self._attr_extra_state_attributes["period"] = self._bucket
+        self._attr_extra_state_attributes["source"] = (
+            "router_counter" if self._previous_bytes is not None else "rate_integration"
+        )
         super()._handle_coordinator_update()
 
 
@@ -848,6 +881,7 @@ class HuaweiKnownDevicesSensor(HuaweiSensor):
                 "name": device.name,
                 "mac": device.mac,
                 "ip": device.ip_address,
+                "ip_source": map_ip_source(device.ip_source),
                 "active": device.is_active,
                 "via": device.connected_via_name,
                 "upload": device.upload_rate_kilobytes_s,
@@ -855,10 +889,6 @@ class HuaweiKnownDevicesSensor(HuaweiSensor):
             }
             for device in sorted(devices, key=lambda item: (item.name or "").lower())
         ]
-
-        sample = self.coordinator.raw_device_sample
-        if sample:
-            self._attr_extra_state_attributes["raw_sample"] = sample
 
         super()._handle_coordinator_update()
 
