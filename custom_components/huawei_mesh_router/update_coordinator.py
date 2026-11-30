@@ -17,8 +17,11 @@ from homeassistant.const import (
     CONF_SSL,
     CONF_USERNAME,
     CONF_VERIFY_SSL,
-    CONNECTION_NETWORK_MAC,
 )
+try:
+    from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC
+except ImportError:  # older Home Assistant releases
+    from homeassistant.const import CONNECTION_NETWORK_MAC
 from homeassistant.core import HomeAssistant, callback, CALLBACK_TYPE
 from homeassistant.helpers import entity_registry
 from homeassistant.helpers.entity import DeviceInfo
