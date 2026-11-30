@@ -73,6 +73,10 @@ PERIOD_MONTH: Final = "month"
 IP_SOURCE_AUTOMATIC: Final = "automatic"
 IP_SOURCE_RESERVED: Final = "reserved"
 
+# Bumped when the counter implementation changes in a way that invalidates
+# previously restored totals.
+COUNTER_VERSION: Final = 2
+
 
 def map_ip_source(raw_value: str | None) -> str | None:
     """Map the router's AddressSource to automatic/reserved."""
@@ -626,6 +630,7 @@ class HuaweiClientInfoSensor(HuaweiSensor):
         super().__init__(coordinator, description)
         self._attr_device_info = coordinator.get_client_device_info(device_mac)
         self._is_mac = is_mac
+        self._attr_extra_state_attributes = {}
 
     @property
     def available(self) -> bool:
@@ -731,12 +736,18 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
                 restored = 0.0
             if last_state.attributes.get("period") != bucket:
                 restored = 0.0
+            if last_state.attributes.get("counter_version") != COUNTER_VERSION:
+                # Older builds counted by integrating rates and one build could
+                # credit a reconnecting device with its lifetime total; start
+                # such counters from zero once.
+                restored = 0.0
 
         self._bucket = bucket
         self._total = restored
         self._attr_last_reset = self._period_start(now)
         self._attr_native_value = round(self._total)
         self._attr_extra_state_attributes["period"] = bucket
+        self._attr_extra_state_attributes["counter_version"] = COUNTER_VERSION
         self.async_write_ha_state()
 
     @callback
@@ -801,6 +812,7 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
             self._previous_bytes = current_bytes
         self._attr_native_value = round(self._total)
         self._attr_extra_state_attributes["period"] = self._bucket
+        self._attr_extra_state_attributes["counter_version"] = COUNTER_VERSION
         self._attr_extra_state_attributes["source"] = (
             "router_counter" if self._previous_bytes is not None else "rate_integration"
         )
