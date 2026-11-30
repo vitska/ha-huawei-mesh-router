@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from functools import wraps
 import logging
+import time
 from typing import Any, Callable, Final, Iterable
 
 from homeassistant.components.zone.const import DOMAIN as ZONE_DOMAIN
@@ -27,6 +28,7 @@ from homeassistant.helpers import entity_registry
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_registry import EntityRegistry
 from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .classes import (
@@ -58,7 +60,14 @@ from .client.classes import (
 )
 from .client.const import CONNECTED_VIA_ID_PRIMARY
 from .client.huaweiapi import HuaweiApi
-from .const import ATTR_MANUFACTURER, DOMAIN
+from .const import (
+    ATTR_MANUFACTURER,
+    DOMAIN,
+    PERIOD_DAY,
+    PERIOD_HOUR,
+    PERIOD_MONTH,
+    TRAFFIC_PERIODS,
+)
 from .options import HuaweiIntegrationOptions
 from .utils import (
     HuaweiChangesWatcher,
@@ -302,6 +311,7 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
         integration_options: HuaweiIntegrationOptions,
         tags_map_storage: Store | None,
         zones_map_storage: Store | None,
+        traffic_storage: Store | None = None,
     ) -> None:
         """Initialize HuaweiController."""
         self._is_initial_update: bool = True
@@ -326,6 +336,14 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
 
         self._connected_devices: dict[MAC_ADDR, ConnectedDevice] = {}
         self._wan_info: HuaweiConnectionInfo | None = None
+
+        # Per-device traffic counters, accumulated from the router's own
+        # cumulative Tx/Rx values and persisted across restarts.
+        self._traffic_storage: Store | None = traffic_storage
+        self._traffic: dict[str, dict[str, dict[str, float]]] = {}
+        self._traffic_buckets: dict[str, dict[str, str]] = {}
+        self._traffic_previous: dict[str, dict[str, int | None]] = {}
+        self._last_traffic_save: float = 0.0
 
         self._config: ConfigEntry = config_entry
         self._routersWatcher: ActiveRoutersWatcher = ActiveRoutersWatcher(self)
@@ -680,9 +698,106 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
         self._router_infos[device_mac] = await api.get_router_info()
         self._logger.debug("Router info: updated for '%s'", device_mac)
 
+    # ---------------------------
+    #   traffic accounting
+    # ---------------------------
+    async def async_load_traffic(self) -> None:
+        """Load the persisted per-device traffic counters."""
+        if not self._traffic_storage:
+            return
+        data = await self._traffic_storage.async_load()
+        if isinstance(data, dict):
+            traffic = data.get("traffic")
+            buckets = data.get("buckets")
+            if isinstance(traffic, dict):
+                self._traffic = traffic
+            if isinstance(buckets, dict):
+                self._traffic_buckets = buckets
+
+    async def async_save_traffic(self, force: bool = False) -> None:
+        """Persist the traffic counters, at most once a minute unless forced."""
+        if not self._traffic_storage:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_traffic_save < 60:
+            return
+        self._last_traffic_save = now
+        try:
+            await self._traffic_storage.async_save(
+                {"traffic": self._traffic, "buckets": self._traffic_buckets}
+            )
+        except Exception as ex:  # noqa: BLE001
+            self._logger.warning("Can not save traffic counters: %s", str(ex))
+
+    @staticmethod
+    def _bucket_keys(moment: Any) -> dict[str, str]:
+        local = dt_util.as_local(moment)
+        return {
+            PERIOD_HOUR: local.strftime("%Y-%m-%dT%H"),
+            PERIOD_DAY: local.strftime("%Y-%m-%d"),
+            PERIOD_MONTH: local.strftime("%Y-%m"),
+        }
+
+    def _accumulate_traffic(self) -> None:
+        """Add the router-side byte deltas to hourly, daily and monthly totals."""
+        keys = self._bucket_keys(dt_util.utcnow())
+        for mac, device in self._connected_devices.items():
+            key = str(mac).lower()
+            buckets = self._traffic_buckets.setdefault(key, {})
+            totals = self._traffic.setdefault(
+                key,
+                {
+                    period: {"download": 0.0, "upload": 0.0}
+                    for period in TRAFFIC_PERIODS
+                },
+            )
+            for period, bucket in keys.items():
+                if buckets.get(period) != bucket:
+                    buckets[period] = bucket
+                    totals[period] = {"download": 0.0, "upload": 0.0}
+
+            previous = self._traffic_previous.setdefault(key, {"tx": None, "rx": None})
+            tx = device.tx_kbytes
+            rx = device.rx_kbytes
+            if not device.is_active or tx is None or rx is None:
+                # A reconnecting device gets a fresh baseline; its router-side
+                # counters are cumulative per connection.
+                previous["tx"] = None
+                previous["rx"] = None
+                continue
+
+            tx_bytes = tx * 1024
+            rx_bytes = rx * 1024
+            if previous["tx"] is not None and previous["rx"] is not None:
+                delta_up = tx_bytes - previous["tx"]
+                if delta_up < 0:
+                    delta_up = tx_bytes
+                delta_down = rx_bytes - previous["rx"]
+                if delta_down < 0:
+                    delta_down = rx_bytes
+                if delta_up or delta_down:
+                    for period in TRAFFIC_PERIODS:
+                        totals[period]["upload"] += delta_up
+                        totals[period]["download"] += delta_down
+            previous["tx"] = tx_bytes
+            previous["rx"] = rx_bytes
+
+    def get_traffic(self, device_mac: MAC_ADDR, period: str, is_upload: bool) -> float:
+        """Return the bytes a device transferred in the current period."""
+        totals = self._traffic.get(str(device_mac).lower(), {}).get(period)
+        if not totals:
+            return 0.0
+        value = totals.get("upload" if is_upload else "download", 0.0)
+        return float(value)
+
+    def get_traffic_summary(self, device_mac: MAC_ADDR) -> dict[str, dict[str, float]]:
+        """Return all traffic totals of a device."""
+        return self._traffic.get(str(device_mac).lower(), {})
+
     def unload(self) -> None:
         """Unload the coordinator and disconnect from API."""
         self._is_unloaded = True
+        self.hass.async_create_task(self.async_save_traffic(force=True))
         self._logger.debug("Coordinator is unloaded")
         for router_api in self._apis.values():
             self._safe_disconnect(router_api)
@@ -1216,6 +1331,8 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
                     connected_via.get("name"),
                 )
 
+        self._accumulate_traffic()
+        self.hass.async_create_task(self.async_save_traffic())
         self._logger.debug("Connected devices updated")
 
     def _select_api(self, device_mac: MAC_ADDR | None) -> HuaweiApi:

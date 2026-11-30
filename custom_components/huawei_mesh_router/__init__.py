@@ -88,9 +88,14 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
     else:
         zones_store = None
 
-    coordinator = HuaweiDataUpdateCoordinator(
-        hass, config_entry, integration_options, tags_store, zones_store
+    traffic_store = Store(
+        hass, STORAGE_VERSION, f"huawei_mesh_{config_entry.entry_id}_traffic"
     )
+
+    coordinator = HuaweiDataUpdateCoordinator(
+        hass, config_entry, integration_options, tags_store, zones_store, traffic_store
+    )
+    await coordinator.async_load_traffic()
     await coordinator.async_config_entry_first_refresh()
 
     config_entry.async_on_unload(config_entry.add_update_listener(update_listener))

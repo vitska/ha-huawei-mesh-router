@@ -16,13 +16,13 @@ from homeassistant.const import UnitOfDataRate, UnitOfInformation
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .classes import DEVICE_TAG, ConnectedDevice, HuaweiInterfaceType
 from .client.classes import MAC_ADDR
 from .client.const import CONNECTED_VIA_ID_PRIMARY
+from .const import PERIOD_DAY, PERIOD_HOUR, PERIOD_MONTH
 from .helpers import (
     generate_entity_id,
     generate_entity_name,
@@ -67,15 +67,10 @@ _FUNCTION_UID_IP_ADDRESS: Final = "sensor_ip_address"
 _FUNCTION_DISPLAYED_NAME_MAC_ADDRESS: Final = "mac address"
 _FUNCTION_UID_MAC_ADDRESS: Final = "sensor_mac_address"
 
-PERIOD_DAY: Final = "day"
-PERIOD_MONTH: Final = "month"
 
 IP_SOURCE_AUTOMATIC: Final = "automatic"
 IP_SOURCE_RESERVED: Final = "reserved"
 
-# Bumped when the counter implementation changes in a way that invalidates
-# previously restored totals.
-COUNTER_VERSION: Final = 2
 
 
 def map_ip_source(raw_value: str | None) -> str | None:
@@ -513,6 +508,8 @@ def watch_for_client_sensors(
                 HuaweiClientRateSensor(coordinator, mac, device.name, False),
                 HuaweiClientInfoSensor(coordinator, mac, device.name, True),
                 HuaweiClientInfoSensor(coordinator, mac, device.name, False),
+                HuaweiClientTrafficSensor(coordinator, mac, device.name, PERIOD_HOUR, True),
+                HuaweiClientTrafficSensor(coordinator, mac, device.name, PERIOD_HOUR, False),
                 HuaweiClientTrafficSensor(coordinator, mac, device.name, PERIOD_DAY, True),
                 HuaweiClientTrafficSensor(coordinator, mac, device.name, PERIOD_DAY, False),
                 HuaweiClientTrafficSensor(
@@ -658,12 +655,11 @@ class HuaweiClientInfoSensor(HuaweiSensor):
 # ---------------------------
 #   HuaweiClientTrafficSensor
 # ---------------------------
-class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
-    """Bytes a client transferred during the current day or month.
+class HuaweiClientTrafficSensor(HuaweiSensor):
+    """Bytes a client transferred during the current hour, day or month.
 
-    The router reports only instantaneous rates, so this integrates
-    rate x elapsed time between coordinator updates, restores the total
-    across restarts, and resets it when the day or month changes.
+    The coordinator accumulates the router's cumulative per-device byte
+    counters; this entity only presents the stored value.
     """
 
     _attr_native_unit_of_measurement = UnitOfInformation.BYTES
@@ -683,7 +679,11 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
         """Initialize."""
         self._period = period
         self._is_upload = is_upload
-        display_period = "daily" if period == PERIOD_DAY else "monthly"
+        display_period = {
+            PERIOD_HOUR: "hourly",
+            PERIOD_DAY: "daily",
+            PERIOD_MONTH: "monthly",
+        }.get(period, period)
         direction = "upload" if is_upload else "download"
         function_uid = f"sensor_{period}_{direction}_bytes"
         function_name = f"{display_period} {direction} bytes"
@@ -698,11 +698,6 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
         )
         super().__init__(coordinator, description)
         self._attr_device_info = coordinator.get_client_device_info(device_mac)
-        self._total = 0.0
-        self._bucket: str | None = None
-        self._previous_sample: datetime | None = None
-        self._previous_rate: float | None = None
-        self._previous_bytes: int | None = None
         self._attr_extra_state_attributes = {}
         self._attr_last_reset = None
 
@@ -713,115 +708,35 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
 
     def _bucket_key(self, moment: datetime) -> str:
         local = dt_util.as_local(moment)
-        return local.strftime("%Y-%m-%d") if self._period == PERIOD_DAY else local.strftime("%Y-%m")
+        if self._period == PERIOD_HOUR:
+            return local.strftime("%Y-%m-%dT%H")
+        if self._period == PERIOD_DAY:
+            return local.strftime("%Y-%m-%d")
+        return local.strftime("%Y-%m")
 
     def _period_start(self, moment: datetime) -> datetime:
         local = dt_util.as_local(moment)
+        if self._period == PERIOD_HOUR:
+            return local.replace(minute=0, second=0, microsecond=0)
         if self._period == PERIOD_DAY:
             return local.replace(hour=0, minute=0, second=0, microsecond=0)
         return local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-
-    async def async_added_to_hass(self) -> None:
-        """Restore the accumulated total and the period it belongs to."""
-        last_state = await self.async_get_last_state()
-        await super().async_added_to_hass()
-
-        now = dt_util.utcnow()
-        bucket = self._bucket_key(now)
-        restored = 0.0
-        if last_state is not None:
-            try:
-                restored = float(last_state.state)
-            except (TypeError, ValueError):
-                restored = 0.0
-            if last_state.attributes.get("period") != bucket:
-                restored = 0.0
-            if last_state.attributes.get("counter_version") != COUNTER_VERSION:
-                # Older builds counted by integrating rates and one build could
-                # credit a reconnecting device with its lifetime total; start
-                # such counters from zero once.
-                restored = 0.0
-
-        self._bucket = bucket
-        self._total = restored
-        self._attr_last_reset = self._period_start(now)
-        self._attr_native_value = round(self._total)
-        self._attr_extra_state_attributes["period"] = bucket
-        self._attr_extra_state_attributes["counter_version"] = COUNTER_VERSION
-        self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
         now = dt_util.utcnow()
-        bucket = self._bucket_key(now)
-
-        if self._bucket is None:
-            self._bucket = bucket
-            self._attr_last_reset = self._period_start(now)
-        elif bucket != self._bucket:
-            # New day or month: start the counter over.
-            self._total = 0.0
-            self._bucket = bucket
-            self._attr_last_reset = self._period_start(now)
-
-        device = self.coordinator.connected_devices.get(
-            self.entity_description.device_mac
-        )
-        current_rate = None
-        current_bytes = None
-        if device is not None:
-            current_rate = (
-                float(device.upload_rate_kilobytes_s)
-                if self._is_upload
-                else float(device.download_rate_kilobytes_s)
+        self._attr_last_reset = self._period_start(now)
+        self._attr_native_value = round(
+            self.coordinator.get_traffic(
+                self.entity_description.device_mac, self._period, self._is_upload
             )
-            # The router reports cumulative Tx/Rx kilobytes per device; their
-            # delta is exact regardless of the polling interval.
-            kbytes = device.tx_kbytes if self._is_upload else device.rx_kbytes
-            if kbytes is not None:
-                current_bytes = kbytes * 1024
-
-        if (
-            device is not None
-            and device.is_active
-            and self._previous_sample is not None
-        ):
-            if current_bytes is not None and self._previous_bytes is not None:
-                delta = current_bytes - self._previous_bytes
-                if delta < 0:
-                    # The router counter restarted (router reboot or lease reset).
-                    delta = current_bytes
-                self._total += delta
-            elif current_rate is not None and self._previous_rate is not None:
-                elapsed = (now - self._previous_sample).total_seconds()
-                if 0 < elapsed <= 3600:
-                    # Fallback: trapezoidal integration of the sampled rates.
-                    average_rate = (self._previous_rate + current_rate) / 2.0
-                    self._total += average_rate * 1024.0 * elapsed
-
-        self._previous_sample = now
-        if device is None or not device.is_active:
-            # The router keeps cumulative counters per connection: re-baseline on
-            # the next active sample so a reconnecting device is not credited with
-            # everything it transferred since the router booted.
-            self._previous_rate = None
-            self._previous_bytes = None
-        else:
-            self._previous_rate = current_rate
-            self._previous_bytes = current_bytes
-        self._attr_native_value = round(self._total)
-        self._attr_extra_state_attributes["period"] = self._bucket
-        self._attr_extra_state_attributes["counter_version"] = COUNTER_VERSION
-        self._attr_extra_state_attributes["source"] = (
-            "router_counter" if self._previous_bytes is not None else "rate_integration"
         )
+        self._attr_extra_state_attributes["period"] = self._bucket_key(now)
+        self._attr_extra_state_attributes["source"] = "router_counter"
         super()._handle_coordinator_update()
 
 
-# ---------------------------
-#   HuaweiWanRateSensor
-# ---------------------------
 class HuaweiWanRateSensor(HuaweiSensor):
     """Current WAN upload or download rate of the primary router."""
 
@@ -905,6 +820,18 @@ class HuaweiKnownDevicesSensor(HuaweiSensor):
                 "via": device.connected_via_name,
                 "upload": device.upload_rate_kilobytes_s,
                 "download": device.download_rate_kilobytes_s,
+                "hourly_down": self.coordinator.get_traffic(
+                    device.mac, PERIOD_HOUR, False
+                ),
+                "hourly_up": self.coordinator.get_traffic(device.mac, PERIOD_HOUR, True),
+                "daily_down": self.coordinator.get_traffic(device.mac, PERIOD_DAY, False),
+                "daily_up": self.coordinator.get_traffic(device.mac, PERIOD_DAY, True),
+                "monthly_down": self.coordinator.get_traffic(
+                    device.mac, PERIOD_MONTH, False
+                ),
+                "monthly_up": self.coordinator.get_traffic(
+                    device.mac, PERIOD_MONTH, True
+                ),
             }
             for device in sorted(devices, key=lambda item: (item.name or "").lower())
         ]
