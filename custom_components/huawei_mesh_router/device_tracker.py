@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from homeassistant.components.device_tracker.config_entry import ScannerEntity
+try:
+    # Modern Home Assistant exports the entity classes from the package root.
+    from homeassistant.components.device_tracker import ScannerEntity
+except ImportError:  # pragma: no cover - older Home Assistant only
+    # Deprecated alias, still required below HA 2023.8.
+    from homeassistant.components.device_tracker.config_entry import ScannerEntity
 from homeassistant.components.device_tracker.const import SourceType
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
