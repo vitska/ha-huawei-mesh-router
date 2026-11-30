@@ -12,11 +12,13 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfDataRate
+from homeassistant.const import UnitOfDataRate, UnitOfInformation
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .classes import DEVICE_TAG, ConnectedDevice, HuaweiInterfaceType
 from .client.classes import MAC_ADDR
@@ -64,6 +66,9 @@ _FUNCTION_UID_IP_ADDRESS: Final = "sensor_ip_address"
 
 _FUNCTION_DISPLAYED_NAME_MAC_ADDRESS: Final = "mac address"
 _FUNCTION_UID_MAC_ADDRESS: Final = "sensor_mac_address"
+
+PERIOD_DAY: Final = "day"
+PERIOD_MONTH: Final = "month"
 
 ENTITY_DOMAIN: Final = "sensor"
 
@@ -489,6 +494,14 @@ def watch_for_client_sensors(
                 HuaweiClientRateSensor(coordinator, mac, device.name, False),
                 HuaweiClientInfoSensor(coordinator, mac, device.name, True),
                 HuaweiClientInfoSensor(coordinator, mac, device.name, False),
+                HuaweiClientTrafficSensor(coordinator, mac, device.name, PERIOD_DAY, True),
+                HuaweiClientTrafficSensor(coordinator, mac, device.name, PERIOD_DAY, False),
+                HuaweiClientTrafficSensor(
+                    coordinator, mac, device.name, PERIOD_MONTH, True
+                ),
+                HuaweiClientTrafficSensor(
+                    coordinator, mac, device.name, PERIOD_MONTH, False
+                ),
             ]
             known[mac] = entities
             new_entities.extend(entities)
@@ -616,6 +629,127 @@ class HuaweiClientInfoSensor(HuaweiSensor):
             self._attr_native_value = device.mac
         else:
             self._attr_native_value = device.ip_address
+        super()._handle_coordinator_update()
+
+
+# ---------------------------
+#   HuaweiClientTrafficSensor
+# ---------------------------
+class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
+    """Bytes a client transferred during the current day or month.
+
+    The router reports only instantaneous rates, so this integrates
+    rate x elapsed time between coordinator updates, restores the total
+    across restarts, and resets it when the day or month changes.
+    """
+
+    _attr_native_unit_of_measurement = UnitOfInformation.BYTES
+    _attr_device_class = SensorDeviceClass.DATA_SIZE
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_suggested_display_precision = 0
+    _attr_native_value: float = 0
+
+    def __init__(
+        self,
+        coordinator: HuaweiDataUpdateCoordinator,
+        device_mac: MAC_ADDR,
+        device_name: str,
+        period: str,
+        is_upload: bool,
+    ) -> None:
+        """Initialize."""
+        self._period = period
+        self._is_upload = is_upload
+        display_period = "daily" if period == PERIOD_DAY else "monthly"
+        direction = "upload" if is_upload else "download"
+        function_uid = f"sensor_{period}_{direction}_bytes"
+        function_name = f"{display_period} {direction} bytes"
+        description = HuaweiSensorEntityDescription(
+            key=f"{device_mac}_{function_uid}",
+            icon="mdi:upload" if is_upload else "mdi:download",
+            name=generate_entity_name(function_name, device_name),
+            device_mac=device_mac,
+            device_name=device_name,
+            function_uid=function_uid,
+            function_name=function_name,
+        )
+        super().__init__(coordinator, description)
+        self._attr_device_info = coordinator.get_client_device_info(device_mac)
+        self._total = 0.0
+        self._bucket: str | None = None
+        self._previous_sample: datetime | None = None
+        self._attr_extra_state_attributes = {}
+        self._attr_last_reset = None
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available."""
+        return self.coordinator.is_router_online()
+
+    def _bucket_key(self, moment: datetime) -> str:
+        local = dt_util.as_local(moment)
+        return local.strftime("%Y-%m-%d") if self._period == PERIOD_DAY else local.strftime("%Y-%m")
+
+    def _period_start(self, moment: datetime) -> datetime:
+        local = dt_util.as_local(moment)
+        if self._period == PERIOD_DAY:
+            return local.replace(hour=0, minute=0, second=0, microsecond=0)
+        return local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the accumulated total and the period it belongs to."""
+        last_state = await self.async_get_last_state()
+        await super().async_added_to_hass()
+
+        now = dt_util.utcnow()
+        bucket = self._bucket_key(now)
+        restored = 0.0
+        if last_state is not None:
+            try:
+                restored = float(last_state.state)
+            except (TypeError, ValueError):
+                restored = 0.0
+            if last_state.attributes.get("period") != bucket:
+                restored = 0.0
+
+        self._bucket = bucket
+        self._total = restored
+        self._attr_last_reset = self._period_start(now)
+        self._attr_native_value = round(self._total)
+        self._attr_extra_state_attributes["period"] = bucket
+        self.async_write_ha_state()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the coordinator."""
+        now = dt_util.utcnow()
+        bucket = self._bucket_key(now)
+
+        if self._bucket is None:
+            self._bucket = bucket
+            self._attr_last_reset = self._period_start(now)
+        elif bucket != self._bucket:
+            # New day or month: start the counter over.
+            self._total = 0.0
+            self._bucket = bucket
+            self._attr_last_reset = self._period_start(now)
+
+        device = self.coordinator.connected_devices.get(
+            self.entity_description.device_mac
+        )
+        if device is not None and device.is_active and self._previous_sample is not None:
+            elapsed = (now - self._previous_sample).total_seconds()
+            if 0 < elapsed <= 3600:
+                rate = (
+                    device.upload_rate_kilobytes_s
+                    if self._is_upload
+                    else device.download_rate_kilobytes_s
+                )
+                self._total += float(rate) * 1024.0 * elapsed
+
+        self._previous_sample = now
+        self._attr_native_value = round(self._total)
+        self._attr_extra_state_attributes["period"] = self._bucket
         super()._handle_coordinator_update()
 
 
