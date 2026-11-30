@@ -678,6 +678,7 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
         self._total = 0.0
         self._bucket: str | None = None
         self._previous_sample: datetime | None = None
+        self._previous_rate: float | None = None
         self._attr_extra_state_attributes = {}
         self._attr_last_reset = None
 
@@ -737,17 +738,30 @@ class HuaweiClientTrafficSensor(HuaweiSensor, RestoreEntity):
         device = self.coordinator.connected_devices.get(
             self.entity_description.device_mac
         )
-        if device is not None and device.is_active and self._previous_sample is not None:
+        current_rate = None
+        if device is not None:
+            current_rate = (
+                float(device.upload_rate_kilobytes_s)
+                if self._is_upload
+                else float(device.download_rate_kilobytes_s)
+            )
+
+        if (
+            device is not None
+            and device.is_active
+            and current_rate is not None
+            and self._previous_sample is not None
+            and self._previous_rate is not None
+        ):
             elapsed = (now - self._previous_sample).total_seconds()
             if 0 < elapsed <= 3600:
-                rate = (
-                    device.upload_rate_kilobytes_s
-                    if self._is_upload
-                    else device.download_rate_kilobytes_s
-                )
-                self._total += float(rate) * 1024.0 * elapsed
+                # Trapezoidal integration: sampled instantaneous rates are noisy,
+                # so use the mean of the two surrounding samples.
+                average_rate = (self._previous_rate + current_rate) / 2.0
+                self._total += average_rate * 1024.0 * elapsed
 
         self._previous_sample = now
+        self._previous_rate = current_rate
         self._attr_native_value = round(self._total)
         self._attr_extra_state_attributes["period"] = self._bucket
         super()._handle_coordinator_update()
