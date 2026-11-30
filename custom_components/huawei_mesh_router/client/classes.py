@@ -308,6 +308,11 @@ class HuaweiClientDevice:
         return self._data.get(property_name)
 
     @property
+    def raw_data(self) -> Dict:
+        """Return a copy of the raw api payload of this device."""
+        return dict(self._data)
+
+    @property
     def mac_address(self) -> MAC_ADDR | None:
         """Return the mac address of the device."""
         return self._data.get("MACAddress")

@@ -856,5 +856,9 @@ class HuaweiKnownDevicesSensor(HuaweiSensor):
             for device in sorted(devices, key=lambda item: (item.name or "").lower())
         ]
 
+        sample = self.coordinator.raw_device_sample
+        if sample:
+            self._attr_extra_state_attributes["raw_sample"] = sample
+
         super()._handle_coordinator_update()
 

@@ -325,6 +325,7 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
         )
 
         self._connected_devices: dict[MAC_ADDR, ConnectedDevice] = {}
+        self._raw_device_sample: dict | None = None
         self._wan_info: HuaweiConnectionInfo | None = None
 
         self._config: ConfigEntry = config_entry
@@ -380,6 +381,11 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
     def cfg_host(self) -> str:
         """Return the host of the router."""
         return self.config_entry.data[CONF_HOST]
+
+    @property
+    def raw_device_sample(self) -> dict | None:
+        """Return one raw router payload, for diagnostics."""
+        return self._raw_device_sample
 
     @property
     def connected_devices(self) -> dict[MAC_ADDR, ConnectedDevice]:
@@ -1042,6 +1048,8 @@ class HuaweiDataUpdateCoordinator(DataUpdateCoordinator):
 
         for device_data in devices_data:
             mac: MAC_ADDR = device_data.mac_address
+            if self._raw_device_sample is None and device_data.is_active:
+                self._raw_device_sample = device_data.raw_data
             ip_address: str = device_data.ip_address
             host_name: str = device_data.host_name or f"device_{mac}"
             name: str = device_data.actual_name or host_name
